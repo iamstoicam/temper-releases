@@ -1,0 +1,169 @@
+# Lives in iamstoicam/temper-releases (public: free Actions minutes and
+# public downloads). Its source is packaging/releases/ in the private code
+# repo; packaging/release.sh copies it here and starts it. It checks out
+# the private code with a read-only deploy key (secret SOURCE_KEY), builds,
+# smoke-tests and publishes the release in this repo under fixed names.
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of iamstoicam/temper to build (v0.2.0)"
+        required: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag }}
+  # No build paths in the binaries (docs/access.md). build-whisper.sh sets
+  # its own RUSTFLAGS.
+  RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=temper
+  # The beta server (server/README.md) and a mail fallback for feedback:
+  # repository variables, not code.
+  TEMPER_SERVER_URL: ${{ vars.TEMPER_SERVER_URL }}
+  TEMPER_FEEDBACK_EMAIL: ${{ vars.TEMPER_FEEDBACK_EMAIL }}
+  # Who answers for personal data in legal/*.md (name and ID, and an email).
+  TEMPER_LEGAL_OWNER: ${{ vars.TEMPER_LEGAL_OWNER }}
+  TEMPER_LEGAL_EMAIL: ${{ vars.TEMPER_LEGAL_EMAIL }}
+
+jobs:
+  linux:
+    # glibc 2.35: runs on Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: iamstoicam/temper
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ./packaging/ubuntu-deps.sh
+      - run: cargo build --release --features gui
+      # Vulkan headers, loader and glslc for temper-whisper-cli.
+      - uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: latest
+          cache: true
+      - run: ./packaging/build-whisper.sh
+      - run: target/release/temper-whisper-cli --help && target/release/temper --version && target/release/temper-whisper-base --version
+      - name: Tarball
+        run: |
+          v=${TAG#v}; d=temper-$v-x86_64-linux
+          mkdir -p "$d/icons" && cp target/release/temper target/release/temper-whisper-base target/release/temper-whisper-avx2 target/release/temper-whisper-cli assets/temper.svg assets/temper.desktop packaging/whisper/LICENSE-whisper.cpp.txt "$d/" && cp assets/icons/*.png "$d/icons/"
+          tar czf "$d.tar.gz" "$d"
+      - name: .deb
+        run: cargo install cargo-deb --locked && cargo deb --no-build
+      - name: .rpm
+        run: cargo install cargo-generate-rpm --locked && cargo generate-rpm
+      - name: AppImage
+        run: |
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool && sudo mv appimagetool /usr/local/bin/
+          sudo apt-get install -y libfuse2
+          ./packaging/appimage/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            temper-*.tar.gz
+            target/debian/*.deb
+            target/generate-rpm/*.rpm
+            target/Temper-x86_64.AppImage
+
+  smoke:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:22.04
+            install: apt-get update && apt-get install -y ./linux/target/debian/*.deb
+          - image: fedora:latest
+            install: dnf install -y ./linux/target/generate-rpm/*.rpm
+          - image: archlinux:latest
+            install: pacman -Sy --noconfirm vulkan-icd-loader wayland libxkbcommon libxkbcommon-x11 libx11 libxcursor libxi libxrandr fontconfig alsa-lib && tar xzf linux/temper-*.tar.gz && install -m755 temper-*/temper temper-*/temper-whisper-* /usr/bin/
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: linux
+      - run: ${{ matrix.install }}
+      - run: temper --version && temper help > /dev/null && temper-whisper-base --version
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: iamstoicam/temper
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --features gui
+      - name: Install Windows Vulkan SDK
+        shell: pwsh
+        run: |
+          $version = "1.4.363.1"
+          $sdk = "C:\VulkanSDK\$version"
+          $installer = Join-Path $env:RUNNER_TEMP "vulkan-sdk.exe"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/vulkan_sdk.exe" -OutFile $installer
+          $process = Start-Process $installer -ArgumentList "--root", $sdk, "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+          foreach ($file in "Include\vulkan\vulkan.h", "Lib\vulkan-1.lib", "Bin\glslc.exe") {
+            if (!(Test-Path "$sdk\$file")) { throw "Vulkan SDK is missing $file" }
+          }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk\Bin" >> $env:GITHUB_PATH
+      - run: ./packaging/build-whisper.sh
+        shell: bash
+      - run: target/release/temper-whisper-cli.exe --help
+      - run: target/release/temper.exe --version
+      - name: Zip
+        shell: pwsh
+        run: |
+          $v = "$env:TAG".TrimStart('v'); $d = "temper-$v-x86_64-windows"
+          New-Item -ItemType Directory $d | Out-Null
+          Copy-Item target/release/temper.exe, target/release/temper-window.exe, target/release/temper-whisper-base.exe, target/release/temper-whisper-avx2.exe, target/release/temper-whisper-cli.exe, packaging/windows/temper.ico, packaging/whisper/LICENSE-whisper.cpp.txt $d
+          Compress-Archive $d "$d.zip"
+      - name: .msi (WiX)
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          $v = "$env:TAG".TrimStart('v')
+          wix build -arch x64 -d Version=$v packaging/windows/temper.wxs -o "temper-$v-x86_64.msi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            temper-*.zip
+            temper-*.msi
+
+  publish:
+    needs: [linux, smoke, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+      # Fixed names: the download page links to /releases/latest/download/<name>.
+      - name: Files
+        run: |
+          mkdir out
+          one() { m=($1); [ ${#m[@]} -eq 1 ] && [ -f "${m[0]}" ] || { echo "expected one $1, found ${#m[@]}"; exit 1; }; cp "${m[0]}" "out/$2"; }
+          one 'windows/*.msi' temper-x86_64.msi
+          one 'windows/*-windows.zip' temper-x86_64-windows.zip
+          one 'linux/target/Temper-x86_64.AppImage' Temper-x86_64.AppImage
+          one 'linux/target/debian/*.deb' temper_amd64.deb
+          one 'linux/target/generate-rpm/*.rpm' temper-x86_64.rpm
+          one 'linux/temper-*-linux.tar.gz' temper-x86_64-linux.tar.gz
+          (cd out && sha256sum -- * > SHA256SUMS)
+          printf 'Temper %s, beta cerrada para Linux y Windows. Para abrirlo necesitas un código de invitación.\n\nDescarga y requisitos: https://temper.kaolinlabs.workers.dev/descargar/\n' "${TAG#v}" > notes.md
+      - run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Temper ${TAG#v}" --notes-file notes.md --latest out/*
+        env:
+          GH_TOKEN: ${{ github.token }}
