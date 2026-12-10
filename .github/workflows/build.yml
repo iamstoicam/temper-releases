@@ -110,11 +110,24 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+        env:
+          # Preserve the bytes of the model examples embedded from Markdown.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
         with:
           repository: iamstoicam/temper
           ref: ${{ inputs.tag }}
           ssh-key: ${{ secrets.SOURCE_KEY }}
           persist-credentials: false
+      - name: Check embedded example line endings
+        shell: pwsh
+        run: |
+          foreach ($file in (Get-ChildItem src/sealed -Filter '*.md')) {
+            if ([System.IO.File]::ReadAllText($file.FullName).Contains("`r`n")) {
+              throw "Git changed line endings in $($file.Name)"
+            }
+          }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --locked --features gui
