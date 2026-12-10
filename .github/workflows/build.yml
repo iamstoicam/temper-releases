@@ -40,7 +40,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: ./packaging/ubuntu-deps.sh
-      - run: cargo build --release --features gui
+      - run: cargo test --release --locked --features gui
+      - run: cargo test --release --locked --features gui downloads_and_starts_provider_tools -- --ignored
+      - run: cargo build --release --locked --features gui
       # Vulkan headers, loader and glslc for temper-whisper-cli.
       - uses: humbletim/install-vulkan-sdk@v1.2
         with:
@@ -80,10 +82,14 @@ jobs:
         include:
           - image: ubuntu:22.04
             install: apt-get update && apt-get install -y ./linux/target/debian/*.deb
+          - image: debian:12
+            install: apt-get update && apt-get install -y ./linux/target/debian/*.deb
           - image: fedora:latest
             install: dnf install -y ./linux/target/generate-rpm/*.rpm
+          - image: opensuse/leap:16.0
+            install: zypper --non-interactive install --allow-unsigned-rpm ./linux/target/generate-rpm/*.rpm
           - image: archlinux:latest
-            install: pacman -Sy --noconfirm vulkan-icd-loader wayland libxkbcommon libxkbcommon-x11 libx11 libxcursor libxi libxrandr fontconfig alsa-lib && tar xzf linux/temper-*.tar.gz && install -m755 temper-*/temper temper-*/temper-whisper-* /usr/bin/
+            install: pacman -Sy --noconfirm vulkan-icd-loader wayland libxkbcommon libxkbcommon-x11 libx11 libxcursor libxi libxrandr fontconfig alsa-lib curl tar gzip && tar xzf linux/temper-*.tar.gz && install -m755 temper-*/temper temper-*/temper-whisper-* /usr/bin/
     runs-on: ubuntu-latest
     container: ${{ matrix.image }}
     steps:
@@ -92,7 +98,13 @@ jobs:
           name: linux
           path: linux
       - run: ${{ matrix.install }}
-      - run: temper --version && temper help > /dev/null && temper-whisper-base --version
+      - name: Smoke test the package and AppImage
+        run: |
+          test "$(temper --version)" = "temper ${TAG#v}"
+          temper help > /dev/null
+          temper-whisper-base --version
+          chmod +x linux/target/Temper-x86_64.AppImage
+          test "$(APPIMAGE_EXTRACT_AND_RUN=1 linux/target/Temper-x86_64.AppImage --version)" = "temper ${TAG#v}"
 
   windows:
     runs-on: windows-latest
@@ -105,7 +117,9 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --features gui
+      - run: cargo test --release --locked --features gui
+      - run: cargo test --release --locked --features gui downloads_and_starts_provider_tools -- --ignored
+      - run: cargo build --release --locked --features gui
       - name: Install Windows Vulkan SDK
         shell: pwsh
         run: |
@@ -137,6 +151,15 @@ jobs:
           dotnet tool install --global wix --version 5.0.2
           $v = "$env:TAG".TrimStart('v')
           wix build -arch x64 -d Version=$v packaging/windows/temper.wxs -o "temper-$v-x86_64.msi"
+      - name: Smoke test the installed MSI
+        shell: pwsh
+        run: |
+          $msi = (Get-Item temper-*-x86_64.msi).FullName
+          $process = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+          $temper = Join-Path $env:ProgramFiles 'Kaolin Temper\temper.exe'
+          $expected = 'temper ' + $env:TAG.TrimStart('v')
+          if ((& $temper --version) -ne $expected) { throw "Installed Temper version did not match $expected" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
